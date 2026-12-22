@@ -52,8 +52,8 @@ def find_opencode_sessions(opencode_dir: Path = DEFAULT_OPENCODE_DIR) -> list[di
     return sessions
 
 
-def iter_opencode_events(session_path: Path, storage_dir: Path | None = None) -> list[BlackboxEvent]:
-    """Normalize an OpenCode exported JSON file or local session storage into black-box events."""
+def _load_opencode_events(session_path: Path, storage_dir: Path | None = None) -> tuple[str, list[BlackboxEvent]]:
+    """Normalize an OpenCode exported JSON file or local session storage into (session_id, events)."""
     parsed = _read_json(session_path)
     session_id = _session_id(parsed, session_path)
     records = _records_from_export(parsed)
@@ -69,8 +69,15 @@ def iter_opencode_events(session_path: Path, storage_dir: Path | None = None) ->
 
     events: list[BlackboxEvent] = []
     pending_without_id: list[str] = []
+    seen_started_ids: set[str] = set()
     for record in records:
-        events.extend(_events_from_record(record, session_id, pending_without_id))
+        events.extend(_events_from_record(record, session_id, pending_without_id, seen_started_ids))
+    return session_id, events
+
+
+def iter_opencode_events(session_path: Path, storage_dir: Path | None = None) -> list[BlackboxEvent]:
+    """Normalize an OpenCode exported JSON file or local session storage into black-box events."""
+    _session_id_val, events = _load_opencode_events(session_path, storage_dir=storage_dir)
     return events
 
 
@@ -78,7 +85,7 @@ def summarize_opencode_session(session_path: Path, storage_dir: Path | None = No
     """Parse an OpenCode session/export and generate a privacy-safe summary."""
     mtime = dt.datetime.fromtimestamp(session_path.stat().st_mtime)
     try:
-        events = iter_opencode_events(session_path, storage_dir=storage_dir)
+        parsed_session_id, events = _load_opencode_events(session_path, storage_dir=storage_dir)
     except Exception as exc:
         return {"error": f"Failed to parse OpenCode session: {exc}", "path": str(session_path), "mtime": mtime.isoformat()}
 
@@ -99,8 +106,11 @@ def summarize_opencode_session(session_path: Path, storage_dir: Path | None = No
         end_time = mtime
 
     analysis = analyze_blackbox_events(events)
+    unsupported_input = session_path.stat().st_size > 0 and not any(
+        event.event_type != "error" for event in events
+    )
     return {
-        "session_id": session_path.stem if session_path.stem.startswith("ses_") else _session_id(_read_json(session_path), session_path),
+        "session_id": session_path.stem if session_path.stem.startswith("ses_") else parsed_session_id,
         "path": str(session_path),
         "last_modified": mtime.isoformat(sep=" "),
         "start_time": start_time.isoformat(sep=" "),
@@ -110,12 +120,16 @@ def summarize_opencode_session(session_path: Path, storage_dir: Path | None = No
         "assistant_turns": analysis["assistant_turns"],
         "tool_calls": analysis["tool_calls"],
         "tools_used": analysis["tools_used"],
-        "errors_count": len(analysis["errors"]),
+        "errors_count": max(len(analysis["errors"]), 1 if unsupported_input else 0),
         "tool_hangs": analysis["missed_tool_calls"],
         "tool_failures": analysis["failed_tool_calls"],
         "risk_findings": analysis["risk_findings"],
-        "blackbox_status": analysis["status"],
-        "status": "hung" if analysis["missed_tool_calls"] else analysis["status"],
+        "blackbox_status": "invalid_or_unsupported_input" if unsupported_input else analysis["status"],
+        "status": (
+            "invalid_or_unsupported_input"
+            if unsupported_input
+            else "hung" if analysis["missed_tool_calls"] else analysis["status"]
+        ),
     }
 
 
@@ -162,9 +176,16 @@ def _records_from_export(parsed: Any) -> list[Any]:
     return []
 
 
-def _events_from_record(record: Any, session_id: str, pending_without_id: list[str]) -> list[BlackboxEvent]:
+def _events_from_record(
+    record: Any,
+    session_id: str,
+    pending_without_id: list[str],
+    seen_started_ids: set[str] | None = None,
+) -> list[BlackboxEvent]:
     if not isinstance(record, dict):
         return []
+    if seen_started_ids is None:
+        seen_started_ids = set()
 
     events: list[BlackboxEvent] = []
     ts = _timestamp(record)
@@ -186,11 +207,15 @@ def _events_from_record(record: Any, session_id: str, pending_without_id: list[s
         state = str(node.get("state") or node.get("status") or "").lower()
         tool_name = node.get("toolName") or node.get("tool_name") or node.get("name") or node.get("tool")
         call_id = node.get("toolCallId") or node.get("tool_call_id") or node.get("callID") or node.get("call_id") or node.get("id")
+        has_args = node.get("args") is not None or node.get("input") is not None or node.get("arguments") is not None
+        started = _is_tool_start(part_type, state, node)
+        ended = _is_tool_result(part_type, state, node)
 
-        if _is_tool_start(part_type, state, node):
+        if started or (ended and has_args and tool_name and (call_id is None or str(call_id) not in seen_started_ids)):
             if call_id is None:
                 call_id = f"{tool_name or 'tool'}:{len(pending_without_id) + 1}"
                 pending_without_id.append(str(call_id))
+            seen_started_ids.add(str(call_id))
             events.append(
                 BlackboxEvent(
                     timestamp=part_ts,
@@ -204,7 +229,7 @@ def _events_from_record(record: Any, session_id: str, pending_without_id: list[s
                 )
             )
 
-        if _is_tool_result(part_type, state, node):
+        if ended:
             if call_id is None and pending_without_id:
                 call_id = pending_without_id.pop(0)
             failed = state in {"error", "failed", "errored"} or bool(node.get("isError") or node.get("is_error"))

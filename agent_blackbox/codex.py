@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import re
@@ -16,6 +17,20 @@ from .blackbox import (
 DEFAULT_CODEX_DIR = Path.home() / ".codex"
 
 
+def _coerce_codex_datetime(value: object, fallback: dt.datetime) -> dt.datetime:
+    if isinstance(value, (int, float)):
+        seconds = value / 1000 if value > 10_000_000_000 else value
+        try:
+            return dt.datetime.fromtimestamp(seconds)
+        except (OSError, OverflowError, ValueError):
+            return fallback
+    if isinstance(value, str) and value:
+        parsed = parse_iso_timestamp(value)
+        if parsed is not None:
+            return parsed
+    return fallback
+
+
 def find_codex_sessions(codex_dir: Path = DEFAULT_CODEX_DIR) -> list[dict]:
     """Locate Codex threads and their rollout transcript JSONL files."""
     db_path = codex_dir / "state_5.sqlite"
@@ -24,7 +39,9 @@ def find_codex_sessions(codex_dir: Path = DEFAULT_CODEX_DIR) -> list[dict]:
     # Try database discovery first
     if db_path.exists():
         try:
-            with sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2) as conn:
+            with contextlib.closing(
+                sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2)
+            ) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     SELECT id, title, rollout_path, cwd, model, tokens_used, updated_at
@@ -48,7 +65,9 @@ def find_codex_sessions(codex_dir: Path = DEFAULT_CODEX_DIR) -> list[dict]:
                             "cwd": cwd,
                             "model": model,
                             "tokens_used": tokens or 0,
-                            "updated_at": dt.datetime.fromtimestamp(mtime_ts)
+                            "updated_at": _coerce_codex_datetime(
+                                mtime_ts, dt.datetime.fromtimestamp(path.stat().st_mtime)
+                            ),
                         })
             return sessions
         except (OSError, sqlite3.Error):

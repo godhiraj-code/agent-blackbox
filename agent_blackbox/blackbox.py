@@ -147,7 +147,7 @@ def event_from_dict(data: dict[str, Any]) -> BlackboxEvent:
     event_type = str(event_type)
     if event_type not in SUPPORTED_EVENT_TYPES:
         raise ValueError(f"unsupported black-box event_type: {event_type}")
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    metadata = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
     for key in ("arguments", "result", "command", "path"):
         if key in data and key not in metadata:
             metadata[key] = data[key]
@@ -160,7 +160,7 @@ def event_from_dict(data: dict[str, Any]) -> BlackboxEvent:
         summary=sanitize(str(data.get("summary") or data.get("message") or "")),
         tool_call_id=data.get("tool_call_id") or data.get("call_id") or data.get("id"),
         tool_name=data.get("tool_name") or data.get("name"),
-        metadata={str(key): safe_json_excerpt(value) for key, value in metadata.items()},
+        metadata={str(key): safe_json_excerpt(value, key=str(key)) for key, value in metadata.items()},
     )
 
 
@@ -241,10 +241,10 @@ def _sanitize_structured(value: object, key: str | None = None) -> object:
     return value
 
 
-def safe_json_excerpt(value: object, max_chars: int = 600) -> str:
+def safe_json_excerpt(value: object, max_chars: int = 600, *, key: str | None = None) -> str:
     if value is None:
         return ""
-    sanitized_value = _sanitize_structured(value)
+    sanitized_value = _sanitize_structured(value, key=key)
     if isinstance(sanitized_value, str):
         text = sanitized_value
     else:
@@ -297,7 +297,7 @@ def detect_risk_findings(text: str, scope: str, max_items: int = 8) -> list[dict
                 continue
             key = (rule.code, snippet)
             if key in seen:
-                break
+                continue
             seen.add(key)
             findings.append(
                 {
@@ -310,10 +310,21 @@ def detect_risk_findings(text: str, scope: str, max_items: int = 8) -> list[dict
                     "recommendation": rule.recommendation,
                 }
             )
-            break
+            if len(findings) >= max_items:
+                break
         if len(findings) >= max_items:
             break
     return findings[:max_items]
+
+
+_RISK_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def sort_risk_findings(findings: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        findings,
+        key=lambda item: _RISK_SEVERITY_ORDER.get(str(item.get("severity") or "").lower(), 99),
+    )
 
 
 def analyze_blackbox_events(events: Iterable[BlackboxEvent]) -> dict[str, Any]:
@@ -343,6 +354,7 @@ def analyze_blackbox_events(events: Iterable[BlackboxEvent]) -> dict[str, Any]:
             str(part)
             for part in (
                 event.summary,
+                event.metadata.get("command") if event.metadata else None,
                 event.metadata.get("arguments") if event.metadata else None,
                 event.metadata.get("result") if event.metadata else None,
             )
@@ -421,7 +433,7 @@ def analyze_blackbox_events(events: Iterable[BlackboxEvent]) -> dict[str, Any]:
         "failed_tool_calls": failed_calls,
         "missed_tool_calls": missed_calls,
         "errors": errors,
-        "risk_findings": risk_findings[:12],
+        "risk_findings": sort_risk_findings(risk_findings)[:12],
         "timeline": event_dicts(ordered),
     }
 
@@ -456,6 +468,8 @@ def _match_open_call(event: BlackboxEvent, open_calls: dict[str, dict[str, Any]]
         ]
         if matches:
             return matches[-1]
+    if event.tool_call_id is not None or event.tool_name is not None:
+        return None
     scoped_calls = [
         call_id
         for call_id, call in open_calls.items()
