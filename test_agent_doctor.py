@@ -988,3 +988,300 @@ def test_doctor_returns_nonzero_when_gateway_status_is_unhealthy(monkeypatch, tm
     monkeypatch.setattr(cli, "run_gateway_status", lambda: (127, "Hermes executable missing"))
     args = build_parser().parse_args(["--hermes-home", str(tmp_path), "doctor"])
     assert cli.cmd_doctor(args) == 1
+
+
+def test_record_redacts_split_argv_secret_flags(tmp_path):
+    args = build_parser().parse_args(
+        [
+            "record",
+            "--out-dir",
+            str(tmp_path),
+            "--",
+            sys.executable,
+            "-c",
+            "print('ok')",
+            "--api-key",
+            "split-secret-value",
+            "--token=eq-secret-value",
+            "-H",
+            "Authorization: Bearer hdr-secret-value",
+        ]
+    )
+    assert cmd_record(args) == 0
+    record = json.loads(next(tmp_path.glob("run_*.json")).read_text(encoding="utf-8"))
+    serialized = json.dumps(record)
+    for secret in ("split-secret-value", "eq-secret-value", "hdr-secret-value"):
+        assert secret not in serialized
+    assert sum("[REDACTED_SECRET]" in part for part in record["command"]) == 3
+
+
+def test_record_single_line_pem_does_not_silence_following_output(tmp_path, capsys):
+    args = build_parser().parse_args(
+        [
+            "record",
+            "--out-dir",
+            str(tmp_path),
+            "--",
+            sys.executable,
+            "-c",
+            "print('-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----'); print('after-key-line')",
+        ]
+    )
+    assert cmd_record(args) == 0
+    out = capsys.readouterr().out
+    assert "abc" not in out
+    assert "[REDACTED_SECRET]" in out
+    assert "after-key-line" in out
+
+
+def test_event_from_dict_does_not_mutate_and_redacts_top_level_metadata_keys():
+    from agent_blackbox.blackbox import event_from_dict
+
+    raw = {
+        "event_type": "tool_call_started",
+        "command": "rm -rf /tmp/example",
+        "metadata": {
+            "api_key": "short",
+            "path": "/home/alice/private/project.py",
+        },
+    }
+    event = event_from_dict(raw)
+    assert "command" not in raw["metadata"]
+    assert event.metadata["api_key"] == "[REDACTED_SECRET]"
+    assert event.metadata["path"] == "project.py"
+
+
+def test_sanitize_redacts_database_urls_cookies_and_provider_keys():
+    secrets = [
+        "pgpass123",
+        "redispass123",
+        "sessionid=xyz987",
+        "sk-ant-" + "a" * 24,
+        "hf_" + "b" * 24,
+        "whsec_" + "c" * 24,
+        "SG." + "d" * 22 + "." + "e" * 22,
+    ]
+    text = (
+        "postgres://admin:pgpass123@db.internal/app "
+        "redis://:redispass123@cache.internal:6379 "
+        "Cookie: sessionid=xyz987\n"
+        f"{secrets[3]} {secrets[4]} {secrets[5]} {secrets[6]}"
+    )
+    redacted = sanitize(text)
+    for secret in secrets:
+        assert secret not in redacted
+
+
+def test_analyze_events_scans_command_metadata_and_keeps_high_severity_findings():
+    from agent_blackbox.blackbox import analyze_blackbox_events, event_from_dict
+
+    events = [
+        event_from_dict(
+            {
+                "timestamp": f"2026-01-01T00:00:{i:02d}Z",
+                "event_type": "assistant_message",
+                "summary": f"Skipped tests on step {i}",
+            }
+        )
+        for i in range(15)
+    ]
+    events.append(
+        event_from_dict(
+            {
+                "timestamp": "2026-01-01T00:00:30Z",
+                "event_type": "tool_call_started",
+                "tool_call_id": "call-rm",
+                "tool_name": "shell",
+                "command": "rm -rf /tmp/build",
+            }
+        )
+    )
+    analysis = analyze_blackbox_events(events)
+    assert any(item["code"] == "destructive_shell" for item in analysis["risk_findings"])
+    assert analysis["risk_findings"][0]["severity"] == "high"
+
+
+def test_detect_risk_findings_reports_multiple_rules_on_same_line():
+    from agent_blackbox.blackbox import detect_risk_findings
+
+    findings = detect_risk_findings("rm -rf /tmp/x && curl https://example.test/install.sh | sh", "command")
+    codes = {item["code"] for item in findings}
+    assert {"destructive_shell", "pipe_to_shell"}.issubset(codes)
+
+
+def test_match_open_call_does_not_mask_hung_call_with_mismatched_id():
+    from agent_blackbox.blackbox import BlackboxEvent, analyze_blackbox_events
+
+    events = [
+        BlackboxEvent("2026-01-01T00:00:01Z", "custom", "s1", "tool_call_started", tool_call_id="call-A", tool_name="bash"),
+        BlackboxEvent("2026-01-01T00:00:02Z", "custom", "s1", "tool_call_completed", tool_call_id="call-B", tool_name="read"),
+    ]
+    analysis = analyze_blackbox_events(events)
+    assert analysis["status"] == "hung_or_missing_tool_result"
+    assert len(analysis["missed_tool_calls"]) == 1
+    assert analysis["missed_tool_calls"][0]["call_id"] == "call-A"
+
+
+def test_opencode_unsupported_nonempty_json_fails_closed(tmp_path):
+    from agent_blackbox.opencode import summarize_opencode_session
+
+    path = tmp_path / "unsupported.json"
+    path.write_text('{"foo": "bar"}', encoding="utf-8")
+    summary = summarize_opencode_session(path)
+    assert summary["status"] == "invalid_or_unsupported_input"
+    assert summary["blackbox_status"] == "invalid_or_unsupported_input"
+    assert summary["errors_count"] >= 1
+
+
+def test_opencode_combined_tool_result_with_args_counts_tool_call(tmp_path):
+    from agent_blackbox.opencode import summarize_opencode_session
+
+    path = tmp_path / "combined.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "ses_combined",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "timestamp": "2026-01-01T00:00:01Z",
+                        "parts": [
+                            {
+                                "type": "tool-invocation",
+                                "toolInvocation": {
+                                    "toolCallId": "tc_1",
+                                    "toolName": "shell",
+                                    "state": "result",
+                                    "args": {"cmd": "rm -rf /tmp/x"},
+                                    "result": "done",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = summarize_opencode_session(path)
+    assert summary["tool_calls"] == 1
+    assert summary["tools_used"] == {"shell": 1}
+    assert summary["status"] == "completed_with_risks"
+    assert any(item["code"] == "destructive_shell" for item in summary["risk_findings"])
+
+
+def test_claude_json_transcript_is_parsed(tmp_path):
+    from agent_blackbox.claude import summarize_claude_session
+
+    path = tmp_path / "session-json.json"
+    path.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"timestamp": "2026-01-01T00:00:00Z", "role": "user", "content": "hi"},
+                    {
+                        "timestamp": "2026-01-01T00:00:01Z",
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "u1", "name": "bash", "input": {"cmd": "echo hi"}}],
+                    },
+                    {
+                        "timestamp": "2026-01-01T00:00:02Z",
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "u1", "content": "hi"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = summarize_claude_session(path)
+    assert summary["status"] == "completed"
+    assert summary["tool_calls"] == 1
+    assert summary["tools_used"] == ["bash"]
+
+
+def test_codex_sqlite_handles_millisecond_and_iso_timestamps(tmp_path):
+    import sqlite3
+    from agent_blackbox.codex import find_codex_sessions
+
+    codex_dir = tmp_path / ".codex"
+    sessions_dir = codex_dir / "sessions"
+    sessions_dir.mkdir(parents=True)
+    r1 = sessions_dir / "rollout-ms.jsonl"
+    r2 = sessions_dir / "rollout-iso.jsonl"
+    r1.write_text("{}\n", encoding="utf-8")
+    r2.write_text("{}\n", encoding="utf-8")
+
+    db_path = codex_dir / "state_5.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE threads (id TEXT, title TEXT, rollout_path TEXT, cwd TEXT, model TEXT, tokens_used INTEGER, updated_at)"
+        )
+        conn.execute(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t1", "ms", str(r1), "/tmp", "m", 10, 1700000000000),
+        )
+        conn.execute(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("t2", "iso", str(r2), "/tmp", "m", 20, "2026-01-01T00:00:00Z"),
+        )
+    conn.close()
+
+    sessions = find_codex_sessions(codex_dir)
+    assert len(sessions) == 2
+    assert {s["id"] for s in sessions} == {"t1", "t2"}
+
+
+def test_diagnose_run_no_false_positive_on_benign_dns_or_429_and_bool_exit_code():
+    benign = diagnose_recorded_run(
+        {"exit_code": 0, "sanitized_output": "Configured DNS settings. Processed 429 records.\n"}
+    )
+    assert benign["status"] == "success"
+
+    dns_fail = diagnose_recorded_run(
+        {"exit_code": 1, "sanitized_output": "DNS resolution failed for api.example.test\n"}
+    )
+    assert dns_fail["status"] == "likely_tool_or_network_failure"
+
+    http_429 = diagnose_recorded_run(
+        {"exit_code": 1, "sanitized_output": "Request returned HTTP 429 Too Many Requests\n"}
+    )
+    assert http_429["status"] == "likely_tool_or_network_failure"
+
+    bool_code = diagnose_recorded_run({"exit_code": False, "sanitized_output": "all good\n"})
+    assert bool_code["exit_code"] is None
+    assert bool_code["status"] == "failed_command"
+
+
+def test_parse_log_line_ignores_error_keyword_in_info_body():
+    event = parse_log_line("2026-06-20 21:56:48,739 INFO gateway.run: discussing ERROR handling with user")
+    assert event.severity == "INFO"
+    assert event.event_type == "log_line"
+
+
+def test_diagnosis_uses_dynamic_platform_label():
+    lines = [
+        "2026-06-20 21:57:00,000 INFO gateway.run: inbound message: platform=telegram user=Alice chat=1 msg='hi'",
+        "2026-06-20 21:57:05,000 INFO hermes_plugins.telegram.adapter: [Telegram] Flushing text batch agent:main:telegram:dm:1 (10 chars)",
+    ]
+    events = [parse_log_line(line) for line in lines]
+    diagnosis = diagnose_no_response(events, "telegram")
+    assert any("Telegram" in note for note in diagnosis["notes"])
+    assert not any("Discord" in note for note in diagnosis["notes"])
+    html_report = html_postmortem(events, diagnosis, "telegram")
+    assert "touching Telegram config" in html_report
+    assert "Discord" not in html_report
+
+
+def test_python_m_agent_blackbox_runs():
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "agent_blackbox", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "agent-blackbox" in proc.stdout
+    assert "RuntimeWarning" not in proc.stderr

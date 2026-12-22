@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import sys
-
 # Backward-compatible wrapper delegating to modularized package structure
 from agent_blackbox.cli import (
     main,

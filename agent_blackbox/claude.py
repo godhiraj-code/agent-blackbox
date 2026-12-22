@@ -33,6 +33,152 @@ def find_claude_projects(claude_dir: Path = DEFAULT_CLAUDE_DIR) -> dict[str, lis
     return projects
 
 
+def _events_from_claude_record(
+    data: dict,
+    session_id: str,
+    pending_without_id: list[str],
+) -> list[BlackboxEvent]:
+    events: list[BlackboxEvent] = []
+    ts_str = data.get("timestamp")
+    message = data.get("message") if isinstance(data.get("message"), dict) else {}
+    role = data.get("role") or message.get("role")
+    msg_type = data.get("type")
+    content = data.get("content") if data.get("content") is not None else message.get("content")
+
+    if role == "user" and not _contains_tool_result(content):
+        events.append(
+            BlackboxEvent(
+                timestamp=ts_str,
+                source="claude",
+                session_id=session_id,
+                event_type="user_prompt",
+                summary="User prompt received",
+            )
+        )
+    elif role == "assistant":
+        events.append(
+            BlackboxEvent(
+                timestamp=ts_str,
+                source="claude",
+                session_id=session_id,
+                event_type="assistant_message",
+                summary="Assistant message emitted",
+            )
+        )
+
+    for part in _content_parts(content):
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "tool_use":
+            tool_name = part.get("name") or "unknown_tool"
+            call_id = part.get("id")
+            if call_id is None:
+                call_id = f"{tool_name}:{len(pending_without_id) + 1}"
+                pending_without_id.append(call_id)
+            events.append(
+                BlackboxEvent(
+                    timestamp=ts_str,
+                    source="claude",
+                    session_id=session_id,
+                    event_type="tool_call_started",
+                    summary=f"Tool call started: {tool_name}",
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                    metadata={"arguments": safe_json_excerpt(part.get("input"))},
+                )
+            )
+        elif part.get("type") == "tool_result":
+            is_error = bool(part.get("is_error"))
+            call_id = part.get("tool_use_id")
+            if call_id is None and pending_without_id:
+                call_id = pending_without_id.pop(0)
+            events.append(
+                BlackboxEvent(
+                    timestamp=ts_str,
+                    source="claude",
+                    session_id=session_id,
+                    event_type="tool_call_failed" if is_error else "tool_call_completed",
+                    severity="ERROR" if is_error else "INFO",
+                    summary="Tool result received",
+                    tool_call_id=call_id,
+                    metadata={"result": safe_json_excerpt(part.get("content"))},
+                )
+            )
+
+    if msg_type == "tool_result":
+        is_error = bool(data.get("is_error"))
+        call_id = data.get("tool_use_id")
+        if call_id is None and pending_without_id:
+            call_id = pending_without_id.pop(0)
+        events.append(
+            BlackboxEvent(
+                timestamp=ts_str,
+                source="claude",
+                session_id=session_id,
+                event_type="tool_call_failed" if is_error else "tool_call_completed",
+                severity="ERROR" if is_error else "INFO",
+                summary="Tool result received",
+                tool_call_id=call_id,
+                metadata={"result": safe_json_excerpt(content)},
+            )
+        )
+    elif msg_type == "error" or data.get("level") == "error":
+        events.append(
+            BlackboxEvent(
+                timestamp=ts_str,
+                source="claude",
+                session_id=session_id,
+                event_type="error",
+                severity="ERROR",
+                summary=safe_json_excerpt(data, max_chars=260),
+            )
+        )
+    return events
+
+
+def _iter_claude_json_events(session_path: Path) -> list[BlackboxEvent]:
+    session_id = session_path.stem.replace("session-", "")
+    parsed = json.loads(session_path.read_text(encoding="utf-8", errors="ignore"))
+    if isinstance(parsed, list):
+        records = parsed
+    elif isinstance(parsed, dict):
+        for key in ("messages", "events", "items"):
+            if isinstance(parsed.get(key), list):
+                records = parsed[key]
+                break
+        else:
+            records = [parsed]
+    else:
+        return [
+            BlackboxEvent(
+                timestamp=None,
+                source="claude",
+                session_id=session_id,
+                event_type="error",
+                severity="ERROR",
+                summary="Unsupported JSON transcript root type",
+            )
+        ]
+
+    events: list[BlackboxEvent] = []
+    pending_without_id: list[str] = []
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            events.append(
+                BlackboxEvent(
+                    timestamp=None,
+                    source="claude",
+                    session_id=session_id,
+                    event_type="error",
+                    severity="ERROR",
+                    summary=f"Malformed JSON record skipped at index {index}",
+                )
+            )
+            continue
+        events.extend(_events_from_claude_record(record, session_id, pending_without_id))
+    return events
+
+
 def iter_claude_events(session_path: Path) -> list[BlackboxEvent]:
     """Normalize a Claude Code transcript into black-box events."""
     events: list[BlackboxEvent] = []
@@ -57,101 +203,19 @@ def iter_claude_events(session_path: Path) -> list[BlackboxEvent]:
                     )
                 )
                 continue
-
-            ts_str = data.get("timestamp")
-            message = data.get("message") if isinstance(data.get("message"), dict) else {}
-            role = data.get("role") or message.get("role")
-            msg_type = data.get("type")
-            content = data.get("content") if data.get("content") is not None else message.get("content")
-
-            if role == "user" and not _contains_tool_result(content):
+            if not isinstance(data, dict):
                 events.append(
                     BlackboxEvent(
-                        timestamp=ts_str,
-                        source="claude",
-                        session_id=session_id,
-                        event_type="user_prompt",
-                        summary="User prompt received",
-                    )
-                )
-            elif role == "assistant":
-                events.append(
-                    BlackboxEvent(
-                        timestamp=ts_str,
-                        source="claude",
-                        session_id=session_id,
-                        event_type="assistant_message",
-                        summary="Assistant message emitted",
-                    )
-                )
-
-            for part in _content_parts(content):
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") == "tool_use":
-                    tool_name = part.get("name") or "unknown_tool"
-                    call_id = part.get("id")
-                    if call_id is None:
-                        call_id = f"{tool_name}:{len(pending_without_id) + 1}"
-                        pending_without_id.append(call_id)
-                    events.append(
-                        BlackboxEvent(
-                            timestamp=ts_str,
-                            source="claude",
-                            session_id=session_id,
-                            event_type="tool_call_started",
-                            summary=f"Tool call started: {tool_name}",
-                            tool_call_id=call_id,
-                            tool_name=tool_name,
-                            metadata={"arguments": safe_json_excerpt(part.get("input"))},
-                        )
-                    )
-                elif part.get("type") == "tool_result":
-                    is_error = bool(part.get("is_error"))
-                    call_id = part.get("tool_use_id")
-                    if call_id is None and pending_without_id:
-                        call_id = pending_without_id.pop(0)
-                    events.append(
-                        BlackboxEvent(
-                            timestamp=ts_str,
-                            source="claude",
-                            session_id=session_id,
-                            event_type="tool_call_failed" if is_error else "tool_call_completed",
-                            severity="ERROR" if is_error else "INFO",
-                            summary="Tool result received",
-                            tool_call_id=call_id,
-                            metadata={"result": safe_json_excerpt(part.get("content"))},
-                        )
-                    )
-
-            if msg_type == "tool_result":
-                is_error = bool(data.get("is_error"))
-                call_id = data.get("tool_use_id")
-                if call_id is None and pending_without_id:
-                    call_id = pending_without_id.pop(0)
-                events.append(
-                    BlackboxEvent(
-                        timestamp=ts_str,
-                        source="claude",
-                        session_id=session_id,
-                        event_type="tool_call_failed" if is_error else "tool_call_completed",
-                        severity="ERROR" if is_error else "INFO",
-                        summary="Tool result received",
-                        tool_call_id=call_id,
-                        metadata={"result": safe_json_excerpt(content)},
-                    )
-                )
-            elif msg_type == "error" or data.get("level") == "error":
-                events.append(
-                    BlackboxEvent(
-                        timestamp=ts_str,
+                        timestamp=None,
                         source="claude",
                         session_id=session_id,
                         event_type="error",
                         severity="ERROR",
-                        summary=safe_json_excerpt(data, max_chars=260),
+                        summary=f"Non-object JSON record skipped at line {line_number}",
                     )
                 )
+                continue
+            events.extend(_events_from_claude_record(data, session_id, pending_without_id))
 
     return events
 
@@ -163,10 +227,18 @@ def summarize_claude_session(session_path: Path) -> dict:
 
     mtime = dt.datetime.fromtimestamp(session_path.stat().st_mtime)
 
-    # If it is a standard JSONL file
     if session_path.suffix == ".jsonl":
         try:
             events = iter_claude_events(session_path)
+        except Exception as exc:
+            return {
+                "error": f"Failed to parse transcript: {exc}",
+                "path": str(session_path),
+                "mtime": mtime.isoformat()
+            }
+    elif session_path.suffix == ".json":
+        try:
+            events = _iter_claude_json_events(session_path)
         except Exception as exc:
             return {
                 "error": f"Failed to parse transcript: {exc}",

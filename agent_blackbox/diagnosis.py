@@ -8,7 +8,7 @@ import shlex
 from pathlib import Path
 from typing import Iterable
 
-from .blackbox import command_to_text, detect_risk_findings, find_recordings
+from .blackbox import command_to_text, detect_risk_findings, find_recordings, sort_risk_findings
 from .parser import Event, sanitize, latest_cron_output
 
 
@@ -142,7 +142,7 @@ def diagnose_no_response(events: Iterable[Event], platform: str) -> dict:
         "latest_inbound": inbound[-1].message if inbound else None,
         "latest_flush": flushes[-1].message if flushes else None,
         "message_trace": message_trace,
-        "notes": build_notes(status, unrelated_noise, cache, same_platform_errors),
+        "notes": build_notes(status, unrelated_noise, cache, same_platform_errors, platform=platform),
     }
 
 
@@ -182,10 +182,20 @@ def correlate_inbound_flushes(inbound: list[Event], flushes: list[Event]) -> lis
     return trace
 
 
-def build_notes(status: str, unrelated_noise: list[Event], cache: list[Event], same_platform_errors: list[Event]) -> list[str]:
+def build_notes(
+    status: str,
+    unrelated_noise: list[Event],
+    cache: list[Event],
+    same_platform_errors: list[Event],
+    platform: str = "discord",
+) -> list[str]:
+    platform_label = platform.title() if platform else "gateway"
     notes: list[str] = []
     if status == "response_flushed":
-        notes.append("The gateway saw the inbound message and later flushed a Discord response. This points to delay/busy-turn, not a dead Discord gateway.")
+        notes.append(
+            f"The gateway saw the inbound message and later flushed a {platform_label} response. "
+            f"This points to delay/busy-turn, not a dead {platform_label} gateway."
+        )
     if status == "agent_busy_or_response_pending":
         notes.append("The gateway saw the inbound message but no outbound flush was found in the selected window. The agent may still be busy, stuck in a tool call, or failed before response delivery.")
     if unrelated_noise:
@@ -199,6 +209,7 @@ def build_notes(status: str, unrelated_noise: list[Event], cache: list[Event], s
 
 
 def postmortem(events: list[Event], diagnosis: dict, platform: str) -> str:
+    platform_label = platform.title() if platform else "gateway"
     lines = [
         "# Agent Incident Postmortem",
         "",
@@ -242,7 +253,7 @@ def postmortem(events: list[Event], diagnosis: dict, platform: str) -> str:
         )
     lines.extend(["", "## Recommended Next Step", ""])
     if diagnosis["status"] == "response_flushed":
-        lines.append("Treat this as a latency/busy-turn UX problem. Add active-turn visibility before touching Discord config.")
+        lines.append(f"Treat this as a latency/busy-turn UX problem. Add active-turn visibility before touching {platform_label} config.")
     elif diagnosis["status"] == "agent_busy_or_response_pending":
         lines.append("Inspect active tool calls/processes and gateway agent logs for a stuck turn.")
     else:
@@ -258,14 +269,19 @@ RUN_MARKERS = [
         re.compile(
             r"\b(timed out|timeout|timeouterror|readtimeout|connecttimeout|etimedout|"
             r"econnreset|econnrefused|enotfound|connection reset|connection refused|"
-            r"network is unreachable|temporary failure in name resolution|dns)\b",
+            r"network is unreachable|temporary failure in name resolution|"
+            r"dns\s+(?:lookup|resolution|error|failure|failed|timeout|timed out))\b",
             re.I,
         ),
     ),
     (
         "likely_tool_or_network_failure",
         "rate limit",
-        re.compile(r"\b(rate[- ]?limit|rate limited|too many requests|http 429|429|quota exceeded)\b", re.I),
+        re.compile(
+            r"\b(rate[- ]?limit|rate limited|too many requests|quota exceeded|"
+            r"(?:http|status|code|error)\s*[:=]?\s*429|429\s+too many requests)\b",
+            re.I,
+        ),
     ),
     (
         "likely_test_failure",
@@ -350,7 +366,7 @@ def diagnose_recorded_run(record: dict) -> dict:
         "status": status,
         "exit_code": exit_code,
         "evidence": evidence,
-        "risk_findings": risk_findings[:12],
+        "risk_findings": sort_risk_findings(risk_findings)[:12],
         "recommended_next_step": _run_recommendation(status),
         "output_source": "sanitized_output" if record.get("sanitized_output") is not None else "raw_output_sanitized_fallback",
         "output_excerpt": _output_excerpt(output),
@@ -507,6 +523,8 @@ def _format_duration(value: object) -> str:
 
 
 def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -561,8 +579,6 @@ def _dedupe_risks(existing: list[dict], incoming: list[dict]) -> list[dict]:
 
 
 def html_postmortem(events: list[Event], diagnosis: dict, platform: str) -> str:
-    import html
-
     # Determine accent colors/classes based on status
     status = diagnosis.get("status", "unknown")
     status_class = "banner-warning"
@@ -675,9 +691,10 @@ def html_postmortem(events: list[Event], diagnosis: dict, platform: str) -> str:
         trace_html.append('<div style="color: var(--text-muted); font-style: italic;">No message correlation trace found in the selected time window.</div>')
 
     # Recommended Next Steps
+    platform_label = platform.title() if platform else "gateway"
     rec_step = ""
     if diagnosis["status"] == "response_flushed":
-        rec_step = "Treat this as a latency/busy-turn UX problem. Add active-turn visibility before touching Discord config."
+        rec_step = f"Treat this as a latency/busy-turn UX problem. Add active-turn visibility before touching {platform_label} config."
     elif diagnosis["status"] == "agent_busy_or_response_pending":
         rec_step = "Inspect active tool calls/processes and gateway agent logs for a stuck turn."
     else:

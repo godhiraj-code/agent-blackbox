@@ -2,30 +2,63 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_HERMES_HOME = Path.home() / "AppData" / "Local" / "hermes"
+if sys.platform == "win32":
+    DEFAULT_HERMES_HOME = Path.home() / "AppData" / "Local" / "hermes"
+else:
+    DEFAULT_HERMES_HOME = Path.home() / ".local" / "share" / "hermes"
 DEFAULT_DEMO_LOG = Path(__file__).parent / "data" / "demo_gateway.txt"
+_SENSITIVE_CLI_FLAGS = {
+    "--api-key",
+    "--api_key",
+    "--apikey",
+    "--token",
+    "--password",
+    "--passwd",
+    "--secret",
+    "--access-token",
+    "--access_token",
+    "--refresh-token",
+    "--refresh_token",
+    "--client-secret",
+    "--client_secret",
+    "--authorization",
+}
+_HEADER_CLI_FLAGS = {"-h", "--header"}
+_SENSITIVE_HEADER_RE = re.compile(r"(?i)^\s*(authorization|cookie|set-cookie|x-api-key|proxy-authorization)\s*:")
+_TIMESTAMP_LEVEL_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?\s+"
+    r"\[?(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]?\b"
+)
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
     re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+"),
+    re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n]+"),
     re.compile(r"(?i)\bbearer\s+[a-z0-9._\-~+/=]+"),
     re.compile(
         r"(?i)\b(api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|client[_-]?secret)"
         r"\b\s*[:=]\s*[\"']?[^\"'\s,;]+[\"']?"
     ),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{20,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bwhsec_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
-    re.compile(r"(?i)\bhttps?://[^\s/:@]+:[^\s/@]+@"),
     re.compile(
-        r"(?i)(?:--(?:api[-_]?key|token|password|secret|access[-_]?token|client[-_]?secret))"
+        r"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftp|ssh)"
+        r"://[^\s/@]*:[^\s/@]+@"
+    ),
+    re.compile(
+        r"(?i)(?:--(?:api[-_]?key|token|password|passwd|secret|access[-_]?token|refresh[-_]?token|client[-_]?secret))"
         r"(?:=|\s+)[^\s]+"
     ),
     re.compile(
@@ -61,12 +94,54 @@ def sanitize(text: str) -> str:
     return redacted
 
 
+def sanitize_command_args(cmd_args: list[str]) -> list[str]:
+    """Sanitize argv elements while also redacting secret values split across flag/value pairs."""
+    sanitized: list[str] = []
+    redact_next = False
+    redact_next_header = False
+    for raw_part in cmd_args:
+        part = str(raw_part)
+        if redact_next:
+            sanitized.append("[REDACTED_SECRET]")
+            redact_next = False
+            continue
+        if redact_next_header:
+            if _SENSITIVE_HEADER_RE.match(part):
+                header_name = part.split(":", 1)[0]
+                sanitized.append(f"{header_name}: [REDACTED_SECRET]")
+            else:
+                sanitized.append(sanitize(part))
+            redact_next_header = False
+            continue
+
+        lowered = part.lower()
+        if lowered in _SENSITIVE_CLI_FLAGS:
+            sanitized.append(part)
+            redact_next = True
+            continue
+        if lowered in _HEADER_CLI_FLAGS:
+            sanitized.append(part)
+            redact_next_header = True
+            continue
+        if "=" in part:
+            flag, _value = part.split("=", 1)
+            if flag.lower() in _SENSITIVE_CLI_FLAGS:
+                sanitized.append(f"{flag}=[REDACTED_SECRET]")
+                continue
+        sanitized.append(sanitize(part))
+    return sanitized
+
+
 def parse_log_line(line: str) -> Event | None:
     ts = parse_timestamp(line)
     severity = "INFO"
-    sev_match = re.search(r"\b(DEBUG|INFO|WARNING|ERROR|CRITICAL)\b", line)
-    if sev_match:
-        severity = sev_match.group(1)
+    level_match = _TIMESTAMP_LEVEL_RE.match(line)
+    if level_match:
+        severity = level_match.group(1)
+    elif ts is None:
+        sev_match = re.search(r"\b(DEBUG|INFO|WARNING|ERROR|CRITICAL)\b", line)
+        if sev_match:
+            severity = sev_match.group(1)
 
     lower = line.lower()
     platform = None

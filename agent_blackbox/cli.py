@@ -21,6 +21,7 @@ from .parser import (
     read_events,
     find_cron_job,
     sanitize,
+    sanitize_command_args,
 )
 from .diagnosis import (
     diagnose_cron_job,
@@ -233,7 +234,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 if args.show_raw_console:
                     terminal.write(line)
                 elif "-----BEGIN " in line and "PRIVATE KEY-----" in line:
-                    in_private_key = True
+                    in_private_key = not ("-----END " in line and "PRIVATE KEY-----" in line)
                     terminal.write("[REDACTED_SECRET]\n")
                 elif in_private_key:
                     if "-----END " in line and "PRIVATE KEY-----" in line:
@@ -290,11 +291,12 @@ def cmd_record(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_path = out_dir / f"run_{run_id}.json"
 
-    stored_command = cmd_args if args.store_raw else [sanitize(str(part)) for part in cmd_args]
+    sanitized_command = sanitize_command_args(cmd_args)
+    stored_command = cmd_args if args.store_raw else sanitized_command
     record = {
         "schema_version": "1.0",
         "id": run_id,
-        "name": sanitize(args.name or " ".join(cmd_args)),
+        "name": sanitize(args.name) if args.name else " ".join(sanitized_command),
         "command": stored_command,
         "start_time": start.isoformat(),
         "end_time": end.isoformat(),
@@ -859,3 +861,7 @@ def _print_session_findings(summary: dict) -> None:
         print("\nRisk findings:")
         for item in summary["risk_findings"][:5]:
             print(f"  - {item['severity']} {item['code']} ({item['scope']}): {item['snippet']}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
